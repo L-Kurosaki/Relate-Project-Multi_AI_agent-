@@ -52,6 +52,69 @@ const PRESET_QUERIES = [
   },
 ];
 
+const IS_STATIC_BUILD = import.meta.env.VITE_STATIC_DEMO === 'true';
+
+interface StaticDemoSnapshot {
+  graphs: Record<string, GraphPayload>;
+  stats: { stores: Record<string, StoreSchemaInfo> };
+  trailingTp: { legs: TradeLeg[] };
+  fundamentals: { fundamentals: FundamentalItem[] };
+  errors: { errors: ErrorItem[] };
+  presets: Record<string, unknown>;
+}
+
+let staticDemoPromise: Promise<StaticDemoSnapshot> | null = null;
+
+function loadStaticDemo(): Promise<StaticDemoSnapshot> {
+  if (!staticDemoPromise) {
+    staticDemoPromise = fetch(`${import.meta.env.BASE_URL}demo-data.json`).then((res) => {
+      if (!res.ok) throw new Error(`Failed to load static demo snapshot (${res.status})`);
+      return res.json() as Promise<StaticDemoSnapshot>;
+    });
+  }
+  return staticDemoPromise;
+}
+
+async function fetchApiJson<T>(url: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(url, init);
+  const contentType = res.headers.get('content-type') || '';
+  if (!res.ok || !contentType.includes('application/json')) {
+    throw new Error(`API unavailable (${res.status})`);
+  }
+  return res.json() as Promise<T>;
+}
+
+function buildStaticGraphPayload(
+  demo: StaticDemoSnapshot,
+  layer: GraphLayer,
+  lod: 'macro' | 'detail',
+  timeframe: string,
+  limit: number,
+): GraphPayload {
+  const tfKey = lod === 'macro' ? 'ALL' : timeframe;
+  const raw = demo.graphs[`${layer}:${lod}:${tfKey}`] ?? demo.graphs[`${layer}:detail:ALL`];
+  if (!raw) {
+    return {
+      nodes: [],
+      links: [],
+      meta: { exists: false, layer, lod, database: `${layer}.rl`, node_count: 0, link_count: 0, truncated: false },
+    };
+  }
+  const nodes = raw.nodes.slice(0, limit);
+  const nodeIds = new Set(nodes.map((n) => n.id));
+  const links = raw.links.filter((l) => nodeIds.has(l.source) && nodeIds.has(l.target));
+  return {
+    nodes,
+    links,
+    meta: {
+      ...raw.meta,
+      node_count: nodes.length,
+      link_count: links.length,
+      truncated: raw.nodes.length > limit || raw.meta.truncated,
+    },
+  };
+}
+
 export const App: React.FC = () => {
   const [layer, setLayer] = useState<GraphLayer>('unified');
   const [lodSetting, setLodSetting] = useState<LodSetting>('auto');
@@ -59,6 +122,7 @@ export const App: React.FC = () => {
   const [timeframe, setTimeframe] = useState<string>('ALL');
   const [gpuBudget, setGpuBudget] = useState<number>(250);
   const [simEnabled, setSimEnabled] = useState<boolean>(true);
+  const [staticMode, setStaticMode] = useState<boolean>(IS_STATIC_BUILD);
 
   const [graphData, setGraphData] = useState<GraphPayload | null>(null);
   const [stores, setStores] = useState<Record<string, StoreSchemaInfo>>({});
@@ -86,37 +150,52 @@ export const App: React.FC = () => {
   const fetchGraph = useCallback(async () => {
     setLoading(true);
     try {
-      const params = new URLSearchParams({
-        layer,
-        lod: effectiveLod,
-        timeframe,
-        limit: String(gpuBudget),
-      });
-      const res = await fetch(`/api/graph?${params.toString()}`);
-      const data: GraphPayload = await res.json();
-      setGraphData(data);
+      if (!staticMode) {
+        try {
+          const params = new URLSearchParams({
+            layer,
+            lod: effectiveLod,
+            timeframe,
+            limit: String(gpuBudget),
+          });
+          const data = await fetchApiJson<GraphPayload>(`/api/graph?${params.toString()}`);
+          setGraphData(data);
+          return;
+        } catch {
+          setStaticMode(true);
+        }
+      }
+      const demo = await loadStaticDemo();
+      setGraphData(buildStaticGraphPayload(demo, layer, effectiveLod, timeframe, gpuBudget));
     } finally {
       setLoading(false);
     }
-  }, [layer, effectiveLod, timeframe, gpuBudget]);
+  }, [layer, effectiveLod, timeframe, gpuBudget, staticMode]);
 
   const fetchSidePanels = useCallback(async () => {
-    const [statsRes, tpRes, fundRes, errRes] = await Promise.all([
-      fetch('/api/stats'),
-      fetch('/api/trailing-tp'),
-      fetch('/api/fundamentals'),
-      fetch('/api/errors'),
-    ]);
-    const statsJson = await statsRes.json();
-    const tpJson = await tpRes.json();
-    const fundJson = await fundRes.json();
-    const errJson = await errRes.json();
-
-    setStores(statsJson.stores || {});
-    setTrailingLegs(tpJson.legs || []);
-    setFundamentals(fundJson.fundamentals || []);
-    setErrors(errJson.errors || []);
-  }, []);
+    if (!staticMode) {
+      try {
+        const [statsJson, tpJson, fundJson, errJson] = await Promise.all([
+          fetchApiJson<{ stores?: Record<string, StoreSchemaInfo> }>('/api/stats'),
+          fetchApiJson<{ legs?: TradeLeg[] }>('/api/trailing-tp'),
+          fetchApiJson<{ fundamentals?: FundamentalItem[] }>('/api/fundamentals'),
+          fetchApiJson<{ errors?: ErrorItem[] }>('/api/errors'),
+        ]);
+        setStores(statsJson.stores || {});
+        setTrailingLegs(tpJson.legs || []);
+        setFundamentals(fundJson.fundamentals || []);
+        setErrors(errJson.errors || []);
+        return;
+      } catch {
+        setStaticMode(true);
+      }
+    }
+    const demo = await loadStaticDemo();
+    setStores(demo.stats?.stores || {});
+    setTrailingLegs(demo.trailingTp?.legs || []);
+    setFundamentals(demo.fundamentals?.fundamentals || []);
+    setErrors(demo.errors?.errors || []);
+  }, [staticMode]);
 
   useEffect(() => {
     fetchGraph();
@@ -127,6 +206,7 @@ export const App: React.FC = () => {
   }, [fetchSidePanels]);
 
   const handleRunPipeline = async () => {
+    if (staticMode) return;
     setPipelineRunning(true);
     try {
       await fetch('/api/pipeline/run', {
@@ -143,13 +223,36 @@ export const App: React.FC = () => {
   const handleRunCypher = async (queryText?: string) => {
     const q = (queryText ?? cypherInput).trim();
     if (!q) return;
-    const res = await fetch('/api/query', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ layer, cypher: q, max_rows: 50 }),
-    });
-    const data = await res.json();
-    setCypherResult(JSON.stringify(data, null, 2));
+    if (!staticMode) {
+      try {
+        const data = await fetchApiJson('/api/query', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ layer, cypher: q, max_rows: 50 }),
+        });
+        setCypherResult(JSON.stringify(data, null, 2));
+        return;
+      } catch {
+        setStaticMode(true);
+      }
+    }
+    const demo = await loadStaticDemo();
+    const presetResult = demo.presets?.[`${layer}:${q}`];
+    if (presetResult) {
+      setCypherResult(JSON.stringify(presetResult, null, 2));
+    } else {
+      setCypherResult(
+        JSON.stringify(
+          {
+            mode: 'static_demo',
+            message:
+              'Custom Cypher execution requires the local Python backend (python3 backend/server.py). Preset queries above work offline.',
+          },
+          null,
+          2,
+        ),
+      );
+    }
   };
 
   const handleSelectNode = useCallback((node: GraphNode | null, nbs: GraphNode[]) => {
@@ -231,10 +334,11 @@ export const App: React.FC = () => {
           <button
             className="btn btn-primary"
             onClick={handleRunPipeline}
-            disabled={pipelineRunning}
+            disabled={pipelineRunning || staticMode}
+            title={staticMode ? 'Static GitHub Pages demo — run backend/server.py locally to re-run agents' : undefined}
           >
             <RefreshCw size={14} className={pipelineRunning ? 'spin' : ''} />
-            {pipelineRunning ? 'Running 5 Agents...' : 'Re-run 5 Agents'}
+            {staticMode ? 'Static Snapshot' : pipelineRunning ? 'Running 5 Agents...' : 'Re-run 5 Agents'}
           </button>
         </div>
       </header>
@@ -257,6 +361,7 @@ export const App: React.FC = () => {
             <span className="badge">
               graph.rl: {(unifiedBytes / 1024).toFixed(0)} KB
             </span>
+            {staticMode && <span className="badge badge-amber">Static Demo</span>}
             {loading && <span className="badge badge-amber">Loading...</span>}
           </div>
 
